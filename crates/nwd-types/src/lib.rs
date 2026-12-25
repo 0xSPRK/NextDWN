@@ -101,25 +101,6 @@ impl TaskState {
 mod tests {
     use super::{InvalidTransition, TaskId, TaskState};
 
-    /// Explicit table of every permitted (from, to) pair; all other pairs are forbidden.
-    const ALLOWED_TRANSITIONS: [(TaskState, TaskState); 15] = [
-        (TaskState::Queued, TaskState::Resolving),
-        (TaskState::Queued, TaskState::Paused),
-        (TaskState::Queued, TaskState::Failed),
-        (TaskState::Resolving, TaskState::Downloading),
-        (TaskState::Resolving, TaskState::Paused),
-        (TaskState::Resolving, TaskState::Failed),
-        (TaskState::Downloading, TaskState::Verifying),
-        (TaskState::Downloading, TaskState::Paused),
-        (TaskState::Downloading, TaskState::Failed),
-        (TaskState::Verifying, TaskState::Completed),
-        (TaskState::Verifying, TaskState::Paused),
-        (TaskState::Verifying, TaskState::Failed),
-        (TaskState::Paused, TaskState::Queued),
-        (TaskState::Paused, TaskState::Failed),
-        (TaskState::Failed, TaskState::Queued),
-    ];
-
     #[test]
     fn task_id_displays_its_numeric_value() {
         assert_eq!(TaskId(42).to_string(), "42");
@@ -127,7 +108,25 @@ mod tests {
 
     #[test]
     fn all_allowed_transitions_succeed() {
-        for (from, to) in ALLOWED_TRANSITIONS {
+        let allowed = [
+            (TaskState::Queued, TaskState::Resolving),
+            (TaskState::Queued, TaskState::Paused),
+            (TaskState::Queued, TaskState::Failed),
+            (TaskState::Resolving, TaskState::Downloading),
+            (TaskState::Resolving, TaskState::Paused),
+            (TaskState::Resolving, TaskState::Failed),
+            (TaskState::Downloading, TaskState::Verifying),
+            (TaskState::Downloading, TaskState::Paused),
+            (TaskState::Downloading, TaskState::Failed),
+            (TaskState::Verifying, TaskState::Completed),
+            (TaskState::Verifying, TaskState::Paused),
+            (TaskState::Verifying, TaskState::Failed),
+            (TaskState::Paused, TaskState::Queued),
+            (TaskState::Paused, TaskState::Failed),
+            (TaskState::Failed, TaskState::Queued),
+        ];
+
+        for (from, to) in allowed {
             assert!(
                 from.can_transition_to(to),
                 "{from:?} -> {to:?} must be allowed"
@@ -138,10 +137,28 @@ mod tests {
 
     #[test]
     fn all_forbidden_transitions_fail() {
+        let allowed = [
+            (TaskState::Queued, TaskState::Resolving),
+            (TaskState::Queued, TaskState::Paused),
+            (TaskState::Queued, TaskState::Failed),
+            (TaskState::Resolving, TaskState::Downloading),
+            (TaskState::Resolving, TaskState::Paused),
+            (TaskState::Resolving, TaskState::Failed),
+            (TaskState::Downloading, TaskState::Verifying),
+            (TaskState::Downloading, TaskState::Paused),
+            (TaskState::Downloading, TaskState::Failed),
+            (TaskState::Verifying, TaskState::Completed),
+            (TaskState::Verifying, TaskState::Paused),
+            (TaskState::Verifying, TaskState::Failed),
+            (TaskState::Paused, TaskState::Queued),
+            (TaskState::Paused, TaskState::Failed),
+            (TaskState::Failed, TaskState::Queued),
+        ];
+
         let mut forbidden_count = 0;
         for from in TaskState::ALL {
             for to in TaskState::ALL {
-                if ALLOWED_TRANSITIONS.contains(&(from, to)) {
+                if allowed.contains(&(from, to)) {
                     continue;
                 }
                 assert!(
@@ -158,7 +175,7 @@ mod tests {
         }
         assert_eq!(
             forbidden_count,
-            TaskState::ALL.len() * TaskState::ALL.len() - ALLOWED_TRANSITIONS.len()
+            TaskState::ALL.len() * TaskState::ALL.len() - allowed.len()
         );
     }
 
