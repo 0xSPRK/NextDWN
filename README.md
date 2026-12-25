@@ -1,6 +1,6 @@
 # NextDWN
 
-A lightweight, native, cross-platform download manager (Windows, Linux, macOS).
+A lightweight, native, cross-platform download manager (Windows, Linux).
 Rust, Tokio, reqwest with rustls — no web runtime, no HTTP API, no GUI yet.
 
 ## Status
