@@ -8,8 +8,16 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+nwd-engine = { path = "../nwd-engine" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+nwd-engine = { path = "../nwd-engine", features = ["test-server"] }
+sha2.workspace = true
+tokio = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true
