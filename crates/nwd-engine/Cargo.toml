@@ -5,7 +5,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+test-server = ["tokio/net"]
+
 [dependencies]
+bytes.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true
