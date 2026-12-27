@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nwd_engine::state::{ResumeState, STATE_SUFFIX};
 use nwd_engine::{
-    DownloadRequest, Engine, Error, ProgressEvent, RetryConfig, cancellation_channel, state_path,
+    DownloadRequest, Engine, Error, ProgressEvent, RetryConfig, SyncPolicy, cancellation_channel,
+    state_path,
 };
 use std::env::VarError;
 use std::path::{Path, PathBuf};
@@ -86,7 +87,7 @@ async fn run_get(url: String, output: PathBuf) -> Result<()> {
         debug!(offset = state.offset, "resuming from saved state");
     }
 
-    let engine = Engine::new(RetryConfig::default())?;
+    let engine = Engine::new(RetryConfig::default(), SyncPolicy::default())?;
     let (events_tx, mut events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     let (canceller, cancel) = cancellation_channel();
     let request = DownloadRequest {

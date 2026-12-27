@@ -4,7 +4,7 @@ use crate::cancel::{CancellationToken, cancellable};
 use crate::error::Error;
 use crate::probe::{self, Probe};
 use crate::state::{ResumeState, part_path, state_path};
-use crate::writer::PartWriter;
+use crate::writer::{PartWriter, SyncPolicy};
 use bytes::Bytes;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_RANGE, RANGE,
@@ -108,24 +108,40 @@ pub struct DownloadOutcome {
     pub attempts: u32,
 }
 
+/// File layout and resume state prepared for a single download attempt.
+struct Attempt {
+    file_name: String,
+    final_path: PathBuf,
+    part: PathBuf,
+    state_file: PathBuf,
+    state: ResumeState,
+    offset: u64,
+}
+
 /// HTTP download engine; independent of database, IPC, and CLI concerns.
 #[derive(Debug)]
 pub struct Engine {
     client: Client,
     retry: RetryConfig,
+    sync: SyncPolicy,
 }
 
 impl Engine {
-    /// Builds an engine with the given retry and timeout configuration.
+    /// Builds an engine with the given retry, timeout, and sync configuration.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Http`] if the HTTP client cannot be constructed.
-    pub fn new(retry: RetryConfig) -> Result<Self, Error> {
+    pub fn new(retry: RetryConfig, sync: SyncPolicy) -> Result<Self, Error> {
+        install_crypto_provider();
         let client = Client::builder()
             .connect_timeout(retry.connect_timeout)
             .build()?;
-        Ok(Self { client, retry })
+        Ok(Self {
+            client,
+            retry,
+            sync,
+        })
     }
 
     /// Runs a single-stream download until completion, cancellation, or failure.
@@ -169,34 +185,16 @@ impl Engine {
                 Err(err) => return Err(err),
             };
 
-            let file_name = resume
-                .as_ref()
-                .map_or_else(|| probe.file_name.clone(), |state| state.file_name.clone());
-            let final_path = request.dir.join(&file_name);
-            if ensure_absent(&final_path).await? {
-                return Err(Error::TargetExists(final_path));
-            }
-
-            let part = part_path(&request.dir, &file_name);
-            let state_file = state_path(&request.dir, &file_name);
-            let usable_state = resume
-                .as_ref()
-                .filter(|state| probe.matches_state(state, &request.url));
-            let desired_offset =
-                carried_offset.unwrap_or_else(|| usable_state.map_or(0, |state| state.offset));
-            let offset = self
-                .prepare_part(&part, desired_offset, &state_file)
-                .await?;
-            first_offset.get_or_insert(offset);
-
-            let mut state = ResumeState {
-                url: request.url.clone(),
-                file_name: file_name.clone(),
+            let Attempt {
+                file_name,
+                final_path,
+                part,
+                state_file,
+                mut state,
                 offset,
-                total_size: probe.total_size,
-                etag: probe.etag.clone(),
-                last_modified: probe.last_modified.clone(),
-            };
+            } = self
+                .prepare_attempt(&request, &probe, resume, carried_offset, &mut first_offset)
+                .await?;
 
             send_event(
                 &request,
@@ -208,7 +206,7 @@ impl Engine {
             )
             .await?;
             send_event(&request, ProgressEvent::State(state.clone())).await?;
-            let writer = PartWriter::start(part.clone(), offset).await?;
+            let writer = PartWriter::start(part.clone(), offset, self.sync.clone()).await?;
             match self
                 .transfer(&request, &base_headers, &probe, &writer, offset, &mut state)
                 .await
@@ -231,18 +229,83 @@ impl Engine {
                 }
                 Err(err) if err.is_retryable() => {
                     debug!(%err, attempt, "download attempt failed, retrying");
-                    // Ensure the writer has closed the part file before the next attempt truncates it.
-                    let _ = writer.finish().await;
-                    carried_offset = Some(state.offset);
+                    // Sync pending bytes and close the part file before the next attempt truncates it.
+                    let durable = match writer.finish().await {
+                        Ok(total) => total,
+                        Err(finish_err) => {
+                            debug!(%finish_err, "part writer failed during shutdown");
+                            state.offset
+                        }
+                    };
+                    state.offset = durable;
+                    carried_offset = Some(durable);
                     last_error = Some(err);
                     // Emit the durable offset before backing off so the caller can save state.
                     send_event(&request, ProgressEvent::State(state)).await?;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    // Sync pending bytes so a later resume starts from durable data,
+                    // then surface the failure (cancellation included).
+                    let durable = match writer.finish().await {
+                        Ok(total) => total,
+                        Err(finish_err) => {
+                            debug!(%finish_err, "part writer failed during shutdown");
+                            state.offset
+                        }
+                    };
+                    state.offset = durable;
+                    publish_state_best_effort(&request, state).await;
+                    return Err(err);
+                }
             }
         }
 
         Err(exhausted(last_error, self.retry.max_attempts))
+    }
+
+    /// Resolves the attempt's paths, reconciles the part file with the chosen
+    /// resume offset, and builds the [`ResumeState`] the transfer updates.
+    async fn prepare_attempt(
+        &self,
+        request: &DownloadRequest,
+        probe: &Probe,
+        resume: Option<&ResumeState>,
+        carried_offset: Option<u64>,
+        first_offset: &mut Option<u64>,
+    ) -> Result<Attempt, Error> {
+        let file_name =
+            resume.map_or_else(|| probe.file_name.clone(), |state| state.file_name.clone());
+        let final_path = request.dir.join(&file_name);
+        if ensure_absent(&final_path).await? {
+            return Err(Error::TargetExists(final_path));
+        }
+
+        let part = part_path(&request.dir, &file_name);
+        let state_file = state_path(&request.dir, &file_name);
+        let usable_state = resume.filter(|state| probe.matches_state(state, &request.url));
+        let desired_offset =
+            carried_offset.unwrap_or_else(|| usable_state.map_or(0, |state| state.offset));
+        let offset = self
+            .prepare_part(&part, desired_offset, &state_file)
+            .await?;
+        first_offset.get_or_insert(offset);
+
+        let state = ResumeState {
+            url: request.url.clone(),
+            file_name: file_name.clone(),
+            offset,
+            total_size: probe.total_size,
+            etag: probe.etag.clone(),
+            last_modified: probe.last_modified.clone(),
+        };
+        Ok(Attempt {
+            file_name,
+            final_path,
+            part,
+            state_file,
+            state,
+            offset,
+        })
     }
 
     /// Verifies the finished part file, renames it into place, and reports success.
@@ -558,28 +621,33 @@ impl Engine {
             if chunk.is_empty() {
                 continue;
             }
-            let new_offset = cancellable(&request.cancel, writer.write(chunk)).await??;
-            let received = new_offset - offset;
-            if expected.is_some_and(|expected| received > expected)
-                || total_size.is_some_and(|total| new_offset > total)
+            let received = chunk.len() as u64;
+            cancellable(&request.cancel, writer.write(chunk)).await??;
+            offset += received;
+            if expected.is_some_and(|expected| offset - initial_offset > expected)
+                || total_size.is_some_and(|total| offset > total)
             {
                 return Err(Error::Incomplete {
                     expected: total_size
                         .unwrap_or_else(|| initial_offset + expected.unwrap_or(received)),
-                    actual: new_offset,
+                    actual: offset,
                 });
             }
-            offset = new_offset;
-            state.offset = offset;
-            send_event(
-                request,
-                ProgressEvent::Progress {
-                    downloaded: offset,
-                    total: total_size,
-                },
-            )
-            .await?;
-            send_event(request, ProgressEvent::State(state.clone())).await?;
+            // Publish only offsets the writer has confirmed as synced, never
+            // bytes that are still pending in the writer.
+            let synced = writer.synced();
+            if synced > state.offset {
+                state.offset = synced;
+                send_event(
+                    request,
+                    ProgressEvent::Progress {
+                        downloaded: synced,
+                        total: total_size,
+                    },
+                )
+                .await?;
+                send_event(request, ProgressEvent::State(state.clone())).await?;
+            }
         }
         if expected.is_some_and(|expected| offset - initial_offset < expected)
             || total_size.is_some_and(|total| offset != total)
@@ -641,10 +709,43 @@ async fn ensure_absent(path: &Path) -> Result<bool, Error> {
     })
 }
 
+/// Installs the `ring` crypto provider once per process.
+///
+/// reqwest's `rustls-no-provider` feature ships no provider, so one must be
+/// installed before the first `Client` is built. `install_default` only fails
+/// when a provider is already installed, which is harmless here.
+///
+/// `ring::default_provider` is deprecated upstream (ring lacks post-quantum
+/// key agreement); the replacement is `aws-lc-rs`, which this project
+/// deliberately avoids to keep the dependency tree free of C build tooling.
+#[allow(
+    deprecated,
+    reason = "ring is required; aws-lc-rs is deliberately avoided"
+)]
+fn install_crypto_provider() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if rustls::crypto::ring::default_provider()
+            .install_default()
+            .is_err()
+        {
+            debug!("a rustls crypto provider was already installed");
+        }
+    });
+}
+
 async fn send_event(request: &DownloadRequest, event: ProgressEvent) -> Result<(), Error> {
     cancellable(&request.cancel, request.events.send(event))
         .await?
         .map_err(|_| Error::EventChannelClosed)
+}
+
+/// Best-effort state publish used on cancellation/failure paths, where the
+/// normal cancellable send would refuse to deliver anything.
+async fn publish_state_best_effort(request: &DownloadRequest, state: ResumeState) {
+    let send = request.events.send(ProgressEvent::State(state));
+    let _ = tokio::time::timeout(Duration::from_millis(500), send).await;
 }
 
 fn exhausted(last_error: Option<Error>, attempts: u32) -> Error {

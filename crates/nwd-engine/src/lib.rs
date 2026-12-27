@@ -21,3 +21,4 @@ pub use engine::{DownloadOutcome, DownloadRequest, Engine, ProgressEvent, RetryC
 pub use error::Error;
 pub use probe::{Probe, filename_from_response, parse_probe_response, sanitize_filename};
 pub use state::{ResumeState, part_path, state_path};
+pub use writer::SyncPolicy;

@@ -12,6 +12,7 @@ test-server = ["tokio/net"]
 bytes.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

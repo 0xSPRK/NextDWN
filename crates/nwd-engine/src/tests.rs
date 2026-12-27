@@ -5,7 +5,7 @@ use crate::error::Error;
 use crate::probe::{ContentRange, parse_content_range};
 use crate::state::{ResumeState, part_path, state_path};
 use crate::test_server::{TestServer, TestServerConfig};
-use crate::{cancellation_channel, sanitize_filename};
+use crate::{SyncPolicy, cancellation_channel, sanitize_filename};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -47,6 +47,14 @@ fn retry_config() -> RetryConfig {
     }
 }
 
+/// Sync policy for tests: frequent enough that mid-transfer offsets advance.
+fn test_sync_policy() -> SyncPolicy {
+    SyncPolicy {
+        interval: Duration::from_millis(5),
+        bytes: 8 * 1024,
+    }
+}
+
 #[derive(Debug)]
 struct Completed {
     outcome: DownloadOutcome,
@@ -60,7 +68,7 @@ async fn run(
     resume: Option<ResumeState>,
 ) -> Result<Result<Completed, Error>, std::io::Error> {
     let engine =
-        Engine::new(retry_config()).map_err(|err| std::io::Error::other(err.to_string()))?;
+        Engine::new(retry_config(), SyncPolicy::default()).map_err(std::io::Error::other)?;
     let (events_tx, mut events_rx) = mpsc::channel(1024);
     let (_canceller, cancel) = cancellation_channel();
     let request = DownloadRequest {
@@ -345,7 +353,7 @@ async fn cancellation_stops_download() -> Result<(), Box<dyn std::error::Error>>
     })
     .await?;
     let dir = TempDir::new("cancel")?;
-    let engine = Engine::new(retry_config())?;
+    let engine = Engine::new(retry_config(), SyncPolicy::default())?;
     let (events_tx, mut events_rx) = mpsc::channel(1024);
     let (canceller, cancel) = cancellation_channel();
     let request = DownloadRequest {
@@ -375,16 +383,18 @@ async fn cancellation_stops_download() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn syncs_bytes_before_publishing_offset() -> Result<(), Box<dyn std::error::Error>> {
     let server = TestServer::start(TestServerConfig {
         body: body_of(200_000),
         chunk_size: 4096,
+        // Pace the server so the writer syncs several times mid-transfer.
+        chunk_delay: Duration::from_millis(2),
         ..TestServerConfig::default()
     })
     .await?;
     let dir = TempDir::new("sync-order")?;
-    let engine = Engine::new(retry_config())?;
+    let engine = Engine::new(retry_config(), test_sync_policy())?;
     let (events_tx, mut events_rx) = mpsc::channel(1024);
     let (_canceller, cancel) = cancellation_channel();
     let part = part_path(dir.path(), "test-file.bin");
